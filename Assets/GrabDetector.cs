@@ -1,12 +1,6 @@
 using System;
-using System.Collections.Generic;
 using UnityEngine;
 
-/// <summary>
-/// Distance-based grab detector.
-/// Every frame measures distance from each fingertip Transform to nearby GrabbableObjects.
-/// When 3+ fingertips are within grabRange → fires onFirstContact callback with curl values.
-/// </summary>
 public class GrabDetector : MonoBehaviour
 {
     [Header("Grab Settings")]
@@ -17,15 +11,16 @@ public class GrabDetector : MonoBehaviour
     public Transform[] fingertips = new Transform[5];
 
     [Header("Attach Point")]
-    [Tooltip("Empty GameObject on the palm — grabbed object snaps here")]
     public Transform handAttachPoint;
 
     // ── Internal ──────────────────────────────────────────────────────────
-    HandSimulator              _hand;
-    Action<float[]>            _onFirstContact;   // callback → GrabToggle
-    GrabbableObject            _heldObject;
-    bool                       _watching  = false;
-    bool                       _contacted = false;
+    HandSimulator    _hand;
+    Action<GripPose> _onFirstContact;
+    GrabbableObject  _heldObject;
+    bool             _watching  = false;
+    bool             _contacted = false;
+
+    public GrabbableObject HeldObject => _heldObject;
 
     void Awake()
     {
@@ -40,8 +35,7 @@ public class GrabDetector : MonoBehaviour
             if (t != null) Gizmos.DrawWireSphere(t.position, grabRange);
     }
 
-    /// <summary>Called by GrabToggle when G is pressed to start closing.</summary>
-    public void StartWatching(Action<float[]> onFirstContact)
+    public void StartWatching(Action<GripPose> onFirstContact)
     {
         _onFirstContact = onFirstContact;
         _watching       = true;
@@ -49,49 +43,108 @@ public class GrabDetector : MonoBehaviour
         _heldObject     = null;
     }
 
-    /// <summary>Called by GrabToggle on release.</summary>
     public void Release()
     {
+        // Hide all indicators
+        ShowIndicators(null);
+
         if (_heldObject != null)
         {
-            _heldObject.Detach();
+            bool snapped = TrySnapToZone(_heldObject);
+            if (!snapped)
+                _heldObject.Detach();
             _heldObject = null;
         }
-        _watching   = false;
-        _contacted  = false;
+
+        _watching  = false;
+        _contacted = false;
+    }
+
+    bool TrySnapToZone(GrabbableObject obj)
+    {
+        SnapZone[] zones = FindObjectsByType<SnapZone>(FindObjectsInactive.Exclude);
+        foreach (var zone in zones)
+            if (zone.TrySnap(obj)) return true;
+        return false;
     }
 
     void Update()
     {
-        if (!_watching || _contacted) return;
+        if (!_watching) return;
 
-        // Find all grabbable objects in the scene
-        GrabbableObject[] grabbables = FindObjectsByType<GrabbableObject>(FindObjectsInactive.Exclude);
-
-        foreach (var obj in grabbables)
+        if (!_contacted)
         {
-            if (obj == null || obj.IsHeld) continue;
-
-            int contactCount = CountFingertipsNear(obj);
-
-            if (contactCount >= requiredFingerCount)
+            // Looking for object to grab
+            GrabbableObject[] grabbables = FindObjectsByType<GrabbableObject>(FindObjectsInactive.Exclude);
+            foreach (var obj in grabbables)
             {
-                // Grab confirmed — read curl values at this exact moment
-                float[] curlAtContact = new float[5];
-                for (int i = 0; i < 5; i++)
-                    curlAtContact[i] = _hand.GetCurl(i);
+                if (obj == null || obj.IsHeld) continue;
+                int contactCount = CountFingertipsNear(obj);
+                if (contactCount >= requiredFingerCount)
+                {
+                    obj.AttachToHand(handAttachPoint);
+                    _heldObject = obj;
+                    _contacted  = true;
+                    _onFirstContact?.Invoke(obj.gripPose);
 
-                // Attach object to hand
-                obj.AttachToHand(handAttachPoint);
-                _heldObject = obj;
-                _contacted  = true;
+                    // Show indicators for matching snap zones
+                    ShowIndicators(obj);
 
-                // Fire callback to GrabToggle so it can freeze fingers + send servo command
-                _onFirstContact?.Invoke(curlAtContact);
-
-                Debug.Log($"[GrabDetector] Grabbed: {obj.name} with {contactCount} fingers");
-                return;
+                    Debug.Log($"[GrabDetector] Grabbed: {obj.name}");
+                    return;
+                }
             }
+        }
+        else if (_heldObject != null)
+        {
+            // Already holding — update indicator states based on proximity to slots
+            UpdateIndicatorProximity(_heldObject);
+        }
+    }
+
+    void ShowIndicators(GrabbableObject obj)
+    {
+        SnapZone[] zones = FindObjectsByType<SnapZone>(FindObjectsInactive.Exclude);
+        foreach (var zone in zones)
+        {
+            SlotIndicator indicator = zone.GetComponent<SlotIndicator>();
+            if (indicator == null) continue;
+
+            if (obj == null)
+            {
+                indicator.Hide();
+                continue;
+            }
+
+            // Show if zone accepts this object (tag match or no tag filter)
+            bool tagMatch = string.IsNullOrEmpty(zone.acceptedTag)
+                         || obj.CompareTag(zone.acceptedTag);
+
+            if (tagMatch && !zone.IsOccupied)
+                indicator.ShowIdle();
+            else
+                indicator.Hide();
+        }
+    }
+
+    void UpdateIndicatorProximity(GrabbableObject obj)
+    {
+        SnapZone[] zones = FindObjectsByType<SnapZone>(FindObjectsInactive.Exclude);
+        foreach (var zone in zones)
+        {
+            SlotIndicator indicator = zone.GetComponent<SlotIndicator>();
+            if (indicator == null) continue;
+
+            bool tagMatch = string.IsNullOrEmpty(zone.acceptedTag)
+                         || obj.CompareTag(zone.acceptedTag);
+
+            if (!tagMatch || zone.IsOccupied) continue;
+
+            float dist = Vector3.Distance(obj.transform.position, zone.slotAttachPoint.position);
+            if (dist <= zone.snapRadius)
+                indicator.ShowReady();
+            else
+                indicator.ShowIdle();
         }
     }
 
@@ -99,7 +152,6 @@ public class GrabDetector : MonoBehaviour
     {
         Collider col = obj.GetComponent<Collider>();
         if (col == null) return 0;
-
         int count = 0;
         foreach (var tip in fingertips)
         {

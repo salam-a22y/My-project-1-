@@ -5,6 +5,9 @@ TagManager:
   serializedVersion: 3
   tags:
   - ram
+  - RAM2
+  - gpu
+  - cpu
   layers:
   - Default
   - TransparentFX

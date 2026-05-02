@@ -18,7 +18,12 @@ public class Finger
     public Transform tipJoint;
     public FingerAngles angles;
 
-    [HideInInspector] public float curl; // 0 = open, 1 = fully closed
+    [HideInInspector] public float curl;
+
+    // Resting pose saved at Start() — animation adds on top of this
+    [HideInInspector] public Quaternion baseRest;
+    [HideInInspector] public Quaternion midRest;
+    [HideInInspector] public Quaternion tipRest;
 }
 
 public class HandSimulator : MonoBehaviour
@@ -38,14 +43,9 @@ public class HandSimulator : MonoBehaviour
     [Header("Fingers (0=Thumb 1=Index 2=Middle 3=Ring 4=Pinky)")]
     public Finger[] fingers = new Finger[5];
 
-    // ── Shared state written by GrabToggle ────────────────────────────────
-    // Target curl per finger (0=open, 1=closed). GrabToggle writes here.
     [HideInInspector] public float[] fingerTargets = new float[5];
+    [HideInInspector] public bool    locked         = false;
 
-    // When true, fingerTargets are frozen at the collision angle (servo locked)
-    [HideInInspector] public bool locked = false;
-
-    // ── Internal ──────────────────────────────────────────────────────────
     float[]    smoothValues = new float[5];
     SerialPort sp;
 
@@ -54,17 +54,23 @@ public class HandSimulator : MonoBehaviour
 
     void Start()
     {
-        // Ensure angle objects exist
         for (int i = 0; i < fingers.Length; i++)
+        {
             if (fingers[i].angles == null)
                 fingers[i].angles = new FingerAngles();
 
-        // Open serial for servo OUTPUT only (no reading)
+            // Save the resting pose set in the editor
+            Finger f = fingers[i];
+            if (f.baseJoint != null) f.baseRest = f.baseJoint.localRotation;
+            if (f.midJoint  != null) f.midRest  = f.midJoint.localRotation;
+            if (f.tipJoint  != null) f.tipRest  = f.tipJoint.localRotation;
+        }
+
         sp = new SerialPort(portName, baudRate);
         try
         {
             sp.Open();
-            Debug.Log($"[HandSimulator] Serial open on {portName} (servo output)");
+            Debug.Log($"[HandSimulator] Serial open on {portName}");
         }
         catch (System.Exception e)
         {
@@ -74,9 +80,7 @@ public class HandSimulator : MonoBehaviour
 
     void Update()
     {
-        // When locked (grab contact happened), freeze the hand pose completely
-        if (locked) return;
-
+        // Always animate — locked just means targets are set by GripPose, not closing
         SmoothAndAnimate();
     }
 
@@ -84,70 +88,65 @@ public class HandSimulator : MonoBehaviour
     {
         for (int i = 0; i < 5; i++)
         {
-            smoothValues[i]  = Mathf.Lerp(smoothValues[i], fingerTargets[i], smoothSpeed);
-            fingers[i].curl  = smoothValues[i];
+            smoothValues[i] = Mathf.Lerp(smoothValues[i], fingerTargets[i], smoothSpeed);
+            fingers[i].curl = smoothValues[i];
 
             Finger f = fingers[i];
             if (f == null) continue;
 
-            FingerAngles a = f.angles;
-            float v = smoothValues[i];
+            FingerAngles a   = f.angles;
+            float        v   = smoothValues[i];
+            float        dir = isRightHand ? -1f : 1f;
 
-            SetJoint(f.baseJoint, Mathf.Lerp(0, a.baseMax, v));
-            SetJoint(f.midJoint,  Mathf.Lerp(0, a.midMax,  v));
-            SetJoint(f.tipJoint,  Mathf.Lerp(0, a.tipMax,  v));
+            // Add curl rotation ON TOP of the resting pose
+            if (f.baseJoint != null)
+                f.baseJoint.localRotation = f.baseRest * Quaternion.Euler(Mathf.Lerp(0, a.baseMax, v) * dir, 0, 0);
+            if (f.midJoint != null)
+                f.midJoint.localRotation  = f.midRest  * Quaternion.Euler(Mathf.Lerp(0, a.midMax,  v) * dir, 0, 0);
+            if (f.tipJoint != null)
+                f.tipJoint.localRotation  = f.tipRest  * Quaternion.Euler(Mathf.Lerp(0, a.tipMax,  v) * dir, 0, 0);
         }
     }
 
-    void SetJoint(Transform joint, float angle)
-    {
-        if (joint == null) return;
-        float dir = isRightHand ? -1f : 1f;
-        joint.localRotation = Quaternion.Euler(angle * dir, 0, 0);
-    }
-
-    /// <summary>
-    /// Send servo lock command with the curl angle at first contact.
-    /// Format: "S:angle0,angle1,angle2,angle3,angle4\n"
-    /// </summary>
     public void SendServoLock(float[] curlAngles)
     {
         if (sp == null || !sp.IsOpen) return;
 
-        // Convert curl (0-1) to actual degrees using each finger's baseMax
         string cmd = "S:";
         for (int i = 0; i < 5; i++)
         {
-            float deg = curlAngles[i] * fingers[i].angles.baseMax;
-            cmd += Mathf.RoundToInt(deg).ToString();
+            // Invert: 0deg = locked (wire tight), 180deg = free (wire slack)
+            float deg         = curlAngles[i] * fingers[i].angles.baseMax;
+            int   invertedDeg = 180 - Mathf.RoundToInt(deg);
+            cmd += Mathf.Clamp(invertedDeg, 0, 180).ToString();
             if (i < 4) cmd += ",";
         }
         cmd += "\n";
 
-        try
-        {
-            sp.Write(cmd);
-            Debug.Log($"[HandSimulator] Servo lock sent: {cmd.Trim()}");
-        }
-        catch (System.Exception e)
-        {
-            Debug.LogWarning($"[HandSimulator] Serial write error: {e.Message}");
-        }
+        try   { sp.Write(cmd); Debug.Log($"[HandSimulator] Servo lock: {cmd.Trim()}"); }
+        catch (System.Exception e) { Debug.LogWarning($"[HandSimulator] Write error: {e.Message}"); }
     }
 
-    /// <summary>Release all servos back to 0.</summary>
+    // Send raw degree angles directly (used by GripPose)
+    public void SendServoLockDeg(int[] angles)
+    {
+        if (sp == null || !sp.IsOpen) return;
+        string cmd = "S:";
+        for (int i = 0; i < 5; i++)
+        {
+            cmd += Mathf.Clamp(angles[i], 0, 180).ToString();
+            if (i < 4) cmd += ",";
+        }
+        cmd += "\n";
+        try   { sp.Write(cmd); Debug.Log($"[HandSimulator] Servo lock: {cmd.Trim()}"); }
+        catch (System.Exception e) { Debug.LogWarning($"[HandSimulator] Write error: {e.Message}"); }
+    }
+
     public void SendServoRelease()
     {
         if (sp == null || !sp.IsOpen) return;
-        try
-        {
-            sp.Write("R\n");
-            Debug.Log("[HandSimulator] Servo release sent");
-        }
-        catch (System.Exception e)
-        {
-            Debug.LogWarning($"[HandSimulator] Serial write error: {e.Message}");
-        }
+        try   { sp.Write("R\n"); Debug.Log("[HandSimulator] Servo release"); }
+        catch (System.Exception e) { Debug.LogWarning($"[HandSimulator] Write error: {e.Message}"); }
     }
 
     void OnDestroy()

@@ -1,36 +1,28 @@
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.XR;
 
 /// <summary>
-/// G key — toggle grab/release.
-///
-/// Grab flow:
-///   1. G pressed → fingers start closing (fingerTargets → 1)
-///   2. GrabDetector detects 3+ fingertips near object → reports collision curl values
-///   3. GrabToggle freezes fingerTargets at those values → sends servo lock command
-///   4. Object attaches to hand
-///
-/// Release flow:
-///   1. G pressed again → servo release sent → fingers open → object detaches
+/// Trigger (index finger) on left controller toggles grab/release.
+/// Also supports G key as fallback for testing without VR.
 /// </summary>
 public class GrabToggle : MonoBehaviour
 {
-    [Header("Input")]
-    public Key toggleKey = Key.G;
+    [Header("VR Input")]
+    [Tooltip("Assign XRI Left Interaction/Activate from XRI Default Input Actions")]
+    public InputActionReference triggerAction;
 
-    [Header("Animation")]
-    [Tooltip("How fast fingers move toward target (higher = snappier)")]
-    [Range(0.01f, 1f)]
-    public float closeSpeed = 0.12f;
+    [Header("Keyboard Fallback")]
+    public Key fallbackKey = Key.G;
 
-    [Range(0.01f, 1f)]
-    public float openSpeed  = 0.2f;
+    [Header("Animation Speed")]
+    [Range(0.01f, 1f)] public float closeSpeed = 0.05f;
+    [Range(0.01f, 1f)] public float openSpeed  = 0.08f;
 
-    // ── Internal ──────────────────────────────────────────────────────────
     HandSimulator _hand;
     GrabDetector  _grab;
-
-    bool _grabbing = false;
+    bool          _grabbing      = false;
+    bool          _triggerWasDown = false;   // for toggle detection on analog trigger
 
     void Awake()
     {
@@ -41,70 +33,90 @@ public class GrabToggle : MonoBehaviour
         if (_grab == null) Debug.LogError("[GrabToggle] GrabDetector missing.");
     }
 
+    void OnEnable()
+    {
+        triggerAction?.action.Enable();
+    }
+
+    void OnDisable()
+    {
+        triggerAction?.action.Disable();
+    }
+
     void Update()
     {
-        if (Keyboard.current == null) return;
+        bool triggered = false;
 
-        if (Keyboard.current[toggleKey].wasPressedThisFrame)
+        // ── VR Trigger ────────────────────────────────────────────────────
+        if (triggerAction != null)
         {
-            if (!_grabbing)
-                StartGrab();
-            else
-                StartRelease();
+            // Read trigger value (0=released, 1=fully pressed)
+            float triggerValue = triggerAction.action.ReadValue<float>();
+            bool  triggerDown  = triggerValue > 0.7f;   // threshold for "pressed"
+
+            // Toggle on press (rising edge only)
+            if (triggerDown && !_triggerWasDown)
+                triggered = true;
+
+            _triggerWasDown = triggerDown;
+        }
+
+        // ── Keyboard fallback ─────────────────────────────────────────────
+        if (Keyboard.current != null && Keyboard.current[fallbackKey].wasPressedThisFrame)
+            triggered = true;
+
+        // ── Toggle grab ───────────────────────────────────────────────────
+        if (triggered)
+        {
+            if (!_grabbing) StartGrab();
+            else            StartRelease();
+        }
+
+        // While holding — continuously read grip pose so slider changes apply live
+        if (_grabbing && _grab.HeldObject != null)
+        {
+            float[] curls = _grab.HeldObject.gripPose.GetCurls();
+            for (int i = 0; i < 5; i++)
+                _hand.fingerTargets[i] = curls[i];
         }
     }
 
     void StartGrab()
     {
-        _grabbing = true;
-        _hand.locked = false;
+        _grabbing         = true;
+        _hand.smoothSpeed = closeSpeed;
 
-        // Tell GrabDetector to start watching for contact
-        _grab.StartWatching(OnFirstContact);
-
-        // Start closing fingers — GrabDetector will freeze them at contact
         for (int i = 0; i < 5; i++)
             _hand.fingerTargets[i] = 1f;
 
-        // Apply close speed to HandSimulator smoothing
-        _hand.smoothSpeed = closeSpeed;
-
-        Debug.Log("[GrabToggle] Grabbing — fingers closing");
+        _grab.StartWatching(OnFirstContact);
+        Debug.Log("[GrabToggle] Grabbing");
     }
 
-    /// <summary>Called by GrabDetector the moment 3+ fingertips touch an object.</summary>
-    public void OnFirstContact(float[] curlAtContact)
+    void OnFirstContact(GripPose pose)
     {
-        if (!_grabbing || _hand.locked) return;
+        if (!_grabbing) return;
 
-        // Freeze fingers exactly at contact angles
+        float[] curls  = pose.GetCurls();
+        int[]   servos = pose.GetServos();
+
         for (int i = 0; i < 5; i++)
-            _hand.fingerTargets[i] = curlAtContact[i];
+            _hand.fingerTargets[i] = curls[i];
 
-        _hand.locked = true;
-
-        // Send locked angles to servos
-        _hand.SendServoLock(curlAtContact);
-
-        Debug.Log("[GrabToggle] Contact! Fingers locked at collision angle.");
+        _hand.SendServoLockDeg(servos);
+        Debug.Log("[GrabToggle] Contact — grip pose applied");
     }
 
     void StartRelease()
     {
-        _grabbing    = false;
-        _hand.locked = false;
+        _grabbing         = false;
+        _hand.smoothSpeed = openSpeed;
 
-        // Release servos
         _hand.SendServoRelease();
-
-        // Tell GrabDetector to drop the object
         _grab.Release();
 
-        // Open fingers
         for (int i = 0; i < 5; i++)
             _hand.fingerTargets[i] = 0f;
-
-        _hand.smoothSpeed = openSpeed;
 
         Debug.Log("[GrabToggle] Released");
     }
